@@ -35,6 +35,8 @@ type Server struct {
 	cssCache     *cache[[]byte]
 	maxDiffLines int
 	refresh      time.Duration // how often an open page polls for changes; 0 disables
+	reviews      *cache[*comparison]
+	review       *comparison // set only on a request-local copy
 }
 
 func NewServer(root string, light, dark string, maxDiffLines int, refresh time.Duration) (*Server, error) {
@@ -64,6 +66,7 @@ func NewServer(root string, light, dark string, maxDiffLines int, refresh time.D
 		cssCache:     newCache[[]byte](24),
 		maxDiffLines: maxDiffLines,
 		refresh:      refresh,
+		reviews:      newCache[*comparison](4),
 	}, nil
 }
 
@@ -96,11 +99,18 @@ type page struct {
 	Tree        []treeNode
 	Theme       themePrefs
 	Refresh     refreshInfo
+
+	ReviewPrefix string
+	Comparison   string
 }
 
 func (s *Server) render(w http.ResponseWriter, r *http.Request, p page) {
 	p.AssetPrefix = assetPrefix
 	p.Theme = s.prefs(r)
+	if c := s.review; c != nil {
+		p.ReviewPrefix = c.prefix
+		p.Comparison = c.baseLabel + " → " + c.target[:8]
+	}
 	p.Refresh = s.refreshFor(r)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -109,8 +119,11 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, p page) {
 	}
 }
 
-func href(rel string, q url.Values) string {
+func (s *Server) href(rel string, q url.Values) string {
 	u := url.URL{Path: "/" + rel}
+	if s.review != nil {
+		u.Path = s.review.prefix + u.Path
+	}
 	if len(q) > 0 {
 		u.RawQuery = q.Encode()
 	}
@@ -123,11 +136,11 @@ func (s *Server) crumbsFor(rel string) ([]crumb, string) {
 		return nil, rootName
 	}
 	parts := strings.Split(rel, "/")
-	crumbs := []crumb{{Name: rootName, URL: "/"}}
+	crumbs := []crumb{{Name: rootName, URL: s.href("", nil)}}
 	for i := 0; i < len(parts)-1; i++ {
 		crumbs = append(crumbs, crumb{
 			Name: parts[i],
-			URL:  href(strings.Join(parts[:i+1], "/"), nil),
+			URL:  s.href(strings.Join(parts[:i+1], "/"), nil),
 		})
 	}
 	return crumbs, parts[len(parts)-1]
@@ -137,18 +150,22 @@ func (s *Server) crumbsFor(rel string) ([]crumb, string) {
 // cookie. An explicit query value is sticky so the setting survives navigation
 // without having to thread a parameter through every link.
 func (s *Server) changedOnly(w http.ResponseWriter, r *http.Request) bool {
+	name := cookieName
+	if s.review != nil {
+		name += "_review"
+	}
 	if v := r.URL.Query().Get("changed"); v != "" {
 		on := v == "1"
 		http.SetCookie(w, &http.Cookie{
-			Name: cookieName, Value: v, Path: "/", MaxAge: 86400 * 30,
+			Name: name, Value: v, Path: "/", MaxAge: 86400 * 30,
 			SameSite: http.SameSiteLaxMode,
 		})
 		return on
 	}
-	if c, err := r.Cookie(cookieName); err == nil {
+	if c, err := r.Cookie(name); err == nil {
 		return c.Value == "1"
 	}
-	return false
+	return s.review != nil
 }
 
 // repoRel maps a path under the serve root to its repository-relative form.
@@ -168,7 +185,7 @@ func (s *Server) repoRel(rel string) string {
 // repo-relative path. Git is asked once about this directory's entries,
 // rather than for every ignored path in the repository.
 func (s *Server) ignoredIn(dirRepoRel string, dirents []fs.DirEntry) map[string]bool {
-	if s.repo == nil || dirRepoRel == "" {
+	if s.repo == nil || s.review != nil || dirRepoRel == "" {
 		return map[string]bool{}
 	}
 	probe := make([]string, 0, len(dirents))
@@ -199,7 +216,31 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	upath := path.Clean("/" + r.URL.Path)
-	if upath == assetPrefix || strings.HasPrefix(upath, assetPrefix+"/") {
+	if s.repo != nil && upath == assetPrefix+"/compare" {
+		s.serveCompare(w, r)
+		return
+	}
+	if s.repo != nil && strings.HasPrefix(upath, reviewPrefix) {
+		base, rest, _ := strings.Cut(strings.TrimPrefix(upath, reviewPrefix), "/")
+		target, rel, _ := strings.Cut(rest, "/")
+		if !objectID.MatchString(base) || !objectID.MatchString(target) {
+			http.NotFound(w, r)
+			return
+		}
+		c, err := s.loadComparison(base, target)
+		if err != nil {
+			http.Error(w, "Comparison unavailable", http.StatusNotFound)
+			return
+		}
+		local := *s
+		local.review, local.refresh = c, 0
+		s = &local
+		if rel == assetPrefix[1:]+"/tree" {
+			s.serveTree(w, r)
+			return
+		}
+		upath = "/" + rel
+	} else if upath == assetPrefix || strings.HasPrefix(upath, assetPrefix+"/") {
 		name := strings.TrimPrefix(upath, assetPrefix+"/")
 		switch name {
 		case "tree":
@@ -226,12 +267,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = s.withStamp(r, rel)
 	changed := s.changedOnly(w, r)
 
-	fi, err := s.fsRoot.Stat(rel)
+	fi, err := s.stat(rel)
 	if err != nil {
 		// A path git knows about but that is no longer on disk is still worth
 		// serving: the diff view shows what was deleted.
 		if repoRel := s.repoRel(rel); repoRel != "" {
-			if e, ok := s.repo.Status().Changed[repoRel]; ok && e.Deleted() {
+			if e, ok := s.status().Changed[repoRel]; ok && e.Deleted() {
 				s.serveDiff(w, r, rel, repoRel, e, false, changed)
 				return
 			}
@@ -287,7 +328,7 @@ type listData struct {
 }
 
 func (s *Server) serveDir(w http.ResponseWriter, r *http.Request, rel string, changedOnly bool) {
-	dirents, err := fs.ReadDir(s.fsRoot.FS(), rel)
+	dirents, err := s.readDir(rel)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -296,7 +337,7 @@ func (s *Server) serveDir(w http.ResponseWriter, r *http.Request, rel string, ch
 	dirRepoRel := s.repoRel(rel)
 	var status *Status
 	if s.repo != nil {
-		status = s.repo.Status()
+		status = s.status()
 	}
 
 	ignored := s.ignoredIn(dirRepoRel, dirents)
@@ -342,7 +383,7 @@ func (s *Server) serveDir(w http.ResponseWriter, r *http.Request, rel string, ch
 			e.Badge, e.BadgeKind, e.BadgeLabel = badgeFor(st)
 		}
 
-		e.URL = href(childRel, nil)
+		e.URL = s.href(childRel, nil)
 		if fi, err := d.Info(); err == nil && !d.IsDir() {
 			e.Size = humanSize(fi.Size())
 		}
@@ -364,7 +405,7 @@ func (s *Server) serveDir(w http.ResponseWriter, r *http.Request, rel string, ch
 			entries = append(entries, listEntry{
 				Name: name, Gone: true,
 				Badge: code, BadgeKind: kind, BadgeLabel: label,
-				URL: href(childRel, url.Values{"view": {"diff"}}),
+				URL: s.href(childRel, url.Values{"view": {"diff"}}),
 			})
 		}
 	}
@@ -380,7 +421,7 @@ func (s *Server) serveDir(w http.ResponseWriter, r *http.Request, rel string, ch
 	if len(entries) == 0 {
 		data.Empty = "Nothing here."
 		if changedOnly {
-			data.Empty = "No changes against HEAD in this directory."
+			data.Empty = "No changes in this directory."
 		}
 	}
 	if !changedOnly {
@@ -421,7 +462,7 @@ func (s *Server) readme(dir string) template.HTML {
 		if dir == "." {
 			p = name
 		}
-		b, err := s.fsRoot.ReadFile(p)
+		b, err := s.readFile(p)
 		if err != nil {
 			continue
 		}

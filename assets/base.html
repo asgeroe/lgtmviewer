@@ -26,8 +26,10 @@
     </span>
     {{- end}}
     {{- if .Git}}
+    <a class="toggle{{if .Comparison}} on{{end}}" href="/__rsrv/compare" title="Compare commits">{{if .Comparison}}{{.Comparison}}{{else}}Compare{{end}}</a>
+    {{if .Comparison}}<a href="/" class="toggle">Working tree</a>{{end}}
     <a class="toggle{{if .ChangedOnly}} on{{end}}" href="{{.ToggleURL}}"
-       title="Show only files that differ from HEAD">changed only</a>
+       title="Show only changed files">changed only</a>
     {{- end}}
     <span id="refresh" class="refresh" data-path="{{.Refresh.Path}}"
           data-stamp="{{.Refresh.Stamp}}" data-every="{{.Refresh.Every}}">
@@ -44,7 +46,7 @@
   </div>
 </header>
 <div class="shell">
-  <aside id="sidebar" class="sidebar">{{template "treelist" .Tree}}</aside>
+  <aside id="sidebar" class="sidebar" data-review="{{.ReviewPrefix}}">{{template "treelist" .Tree}}</aside>
   <main class="{{.BodyClass}}">
 {{.Body}}
   </main>

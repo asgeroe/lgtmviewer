@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"html/template"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
+	"strconv"
 	"strings"
 )
 
@@ -61,7 +64,7 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, rel string, f
 	var entry Entry
 	var isChanged bool
 	if s.repo != nil && repoRel != "" {
-		entry, isChanged = s.repo.Status().Changed[repoRel]
+		entry, isChanged = s.status().Changed[repoRel]
 	}
 
 	kind := classify(rel, fi.Size())
@@ -98,7 +101,7 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, rel string, f
 		return
 	}
 
-	src, err := s.fsRoot.ReadFile(rel)
+	src, err := s.readFile(rel)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -139,20 +142,23 @@ const viewCookieName = "rsrv_view"
 // across files would be actively unhelpful.
 func (s *Server) resolveView(w http.ResponseWriter, r *http.Request, names []string) string {
 	if v := r.URL.Query().Get("view"); v != "" {
-		value := ""
-		if v == "diff" {
-			value = "diff"
+		// A pinned review should never change the live viewer's preferences.
+		if s.review == nil {
+			value := ""
+			if v == "diff" {
+				value = "diff"
+			}
+			http.SetCookie(w, &http.Cookie{
+				Name: viewCookieName, Value: value, Path: "/", MaxAge: 86400 * 30,
+				SameSite: http.SameSiteLaxMode,
+			})
 		}
-		http.SetCookie(w, &http.Cookie{
-			Name: viewCookieName, Value: value, Path: "/", MaxAge: 86400 * 30,
-			SameSite: http.SameSiteLaxMode,
-		})
 		if contains(names, v) {
 			return v
 		}
 		return names[0]
 	}
-	if stickyDiff(r) && contains(names, "diff") {
+	if (s.review != nil || stickyDiff(r)) && contains(names, "diff") {
 		return "diff"
 	}
 	return names[0]
@@ -164,15 +170,41 @@ func stickyDiff(r *http.Request) bool {
 }
 
 func (s *Server) serveRaw(w http.ResponseWriter, r *http.Request, rel string, fi os.FileInfo, ctype string) {
+	if ctype != "" {
+		w.Header().Set("Content-Type", ctype)
+	}
+	if s.review != nil {
+		// Git blobs are not seekable. Stream large objects directly instead
+		// of allocating the entire file for each concurrent download.
+		if fi.Size() > maxTextBytes {
+			if typ := mime.TypeByExtension(path.Ext(rel)); typ != "" {
+				w.Header().Set("Content-Type", typ)
+			}
+			w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+			if r.Method == http.MethodHead {
+				return
+			}
+			cmd := exec.CommandContext(r.Context(), "git", "-C", s.repo.Root, "cat-file", "blob", s.review.files[rel].blob)
+			cmd.Stdout = w
+			if err := cmd.Run(); err != nil {
+				panic(http.ErrAbortHandler)
+			}
+			return
+		}
+		b, err := s.readFile(rel)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeContent(w, r, path.Base(rel), fi.ModTime(), bytes.NewReader(b))
+		return
+	}
 	f, err := s.fsRoot.Open(rel)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
 	defer f.Close()
-	if ctype != "" {
-		w.Header().Set("Content-Type", ctype)
-	}
 	w.Header().Set("Cache-Control", "no-cache")
 	http.ServeContent(w, r, path.Base(rel), fi.ModTime(), f)
 }
@@ -183,7 +215,7 @@ type diffData struct {
 	Rows     []Row
 }
 
-// serveDiff renders the worktree against HEAD, side by side. Every line of both
+// serveDiff renders the selected versions side by side. Every line of both
 // versions is shown; only the tint distinguishes changed rows.
 func (s *Server) serveDiff(w http.ResponseWriter, r *http.Request, rel, repoRel string, entry Entry, onDisk, changedOnly bool) {
 	if s.repo == nil || repoRel == "" {
@@ -198,14 +230,26 @@ func (s *Server) serveDiff(w http.ResponseWriter, r *http.Request, rel, repoRel 
 	}
 
 	var oldSrc, newSrc []byte
-	if !entry.Untracked() {
+	if s.review != nil {
+		if entry.Code() != "A" {
+			var err error
+			oldSrc, err = s.repo.run("cat-file", "blob", s.review.base+":"+headPath)
+			if err != nil {
+				http.Error(w, "Cannot read base file", 500)
+				return
+			}
+		}
+	} else if !entry.Untracked() {
 		if b, err := s.repo.HeadFile(headPath); err == nil {
 			oldSrc = b
 		}
 	}
 	if onDisk {
-		if b, err := s.fsRoot.ReadFile(rel); err == nil {
-			newSrc = b
+		var err error
+		newSrc, err = s.readFile(rel)
+		if err != nil {
+			http.Error(w, "Cannot read target file", 500)
+			return
 		}
 	}
 
@@ -231,15 +275,17 @@ func (s *Server) serveDiff(w http.ResponseWriter, r *http.Request, rel, repoRel 
 		s.rend.Lines(name, string(newSrc)),
 	)
 
-	oldLabel := "HEAD"
+	oldLabel, newLabel := "HEAD", "working tree"
+	if c := s.review; c != nil {
+		oldLabel, newLabel = c.baseLabel, c.target[:8]
+	}
 	if entry.Untracked() {
 		oldLabel = "HEAD (untracked — no committed version)"
 	} else if entry.Orig != "" {
-		oldLabel = "HEAD: " + entry.Orig
+		oldLabel += ": " + entry.Orig
 	}
-	newLabel := "working tree"
 	if !onDisk {
-		newLabel = "working tree (deleted)"
+		newLabel += " (deleted)"
 	}
 
 	body, err := s.exec("diff.html", diffData{OldLabel: oldLabel, NewLabel: newLabel, Rows: rows})
@@ -248,20 +294,33 @@ func (s *Server) serveDiff(w http.ResponseWriter, r *http.Request, rel, repoRel 
 		return
 	}
 
-	names := []string{"source", "raw", "diff"}
+	s.renderFilePage(w, r, rel, entry, true, diffTabs(rel, !onDisk), "diff", "wide", body, changedOnly)
+}
+
+func diffTabs(rel string, deleted bool) []string {
+	if deleted {
+		return []string{"diff"}
+	}
 	if markdownExt[strings.ToLower(path.Ext(rel))] {
-		names = []string{"rendered", "source", "diff"}
+		return []string{"rendered", "source", "diff"}
 	}
-	if !onDisk {
-		names = []string{"diff"}
-	}
-	s.renderFilePage(w, r, rel, entry, true, names, "diff", "wide", body, changedOnly)
+	return []string{"source", "raw", "diff"}
 }
 
 // serveUnified is the large-file fallback: git's unified diff, highlighted with
 // chroma's diff lexer.
 func (s *Server) serveUnified(w http.ResponseWriter, r *http.Request, rel, repoRel string, entry Entry, changedOnly bool) {
-	out, err := s.repo.UnifiedDiff(repoRel)
+	var out []byte
+	var err error
+	if c := s.review; c != nil {
+		args := []string{"--literal-pathspecs", "diff", "-M", c.base, c.target, "--", repoRel}
+		if entry.Orig != "" {
+			args = append(args, entry.Orig)
+		}
+		out, err = s.repo.run(args...)
+	} else {
+		out, err = s.repo.UnifiedDiff(repoRel)
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -273,7 +332,7 @@ func (s *Server) serveUnified(w http.ResponseWriter, r *http.Request, rel, repoR
 	}
 	notice := template.HTML(`<p class="notice">File too large for the side-by-side view; showing the unified diff.</p>`)
 	body = notice + `<div class="source">` + body + `</div>`
-	s.renderFilePage(w, r, rel, entry, true, []string{"source", "raw", "diff"}, "diff", "", body, changedOnly)
+	s.renderFilePage(w, r, rel, entry, true, diffTabs(rel, entry.Deleted()), "diff", "", body, changedOnly)
 }
 
 func (s *Server) renderNotice(w http.ResponseWriter, r *http.Request, rel string, entry Entry, isChanged bool, msg string, changedOnly bool) {
@@ -287,14 +346,14 @@ func (s *Server) renderFilePage(w http.ResponseWriter, r *http.Request, rel stri
 		for _, n := range names {
 			tabs = append(tabs, viewTab{
 				Name:   n,
-				URL:    href(rel, url.Values{"view": {n}}),
+				URL:    s.href(rel, url.Values{"view": {n}}),
 				Active: n == active,
 			})
 		}
 	}
 	// In diff mode, an unchanged file would otherwise just quietly show its
 	// default view, leaving no clue that the mode is still on.
-	if stickyDiff(r) && !contains(names, "diff") && s.repo != nil {
+	if (s.review != nil || stickyDiff(r)) && !contains(names, "diff") && !isChanged && s.repo != nil {
 		tabs = append(tabs, viewTab{
 			Name:     "diff",
 			Disabled: true,

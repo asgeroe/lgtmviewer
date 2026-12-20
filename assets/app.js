@@ -83,8 +83,8 @@
       kids.dataset.loading = "1";
       kids.innerHTML = '<div class="tnote">loading…</div>';
       fetch(
-        "/__rsrv/tree?path=" + encodeURIComponent(li.dataset.path) +
-          "&current=" + encodeURIComponent(location.pathname)
+        sidebar.dataset.review + "/__rsrv/tree?path=" + encodeURIComponent(li.dataset.path) +
+          "&current=" + encodeURIComponent(decodeURIComponent(location.pathname.slice(sidebar.dataset.review.length)))
       )
         .then(function (r) {
           if (!r.ok) throw new Error(r.status);

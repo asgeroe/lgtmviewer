@@ -1,7 +1,6 @@
 package main
 
 import (
-	"io/fs"
 	"net/http"
 	"net/url"
 	"path"
@@ -81,7 +80,7 @@ func (s *Server) expandSet(currentRel string, changedOnly bool, open map[string]
 		expand[k] = true
 	}
 	if currentRel != "." && currentRel != "" {
-		if fi, err := s.fsRoot.Stat(currentRel); err == nil && fi.IsDir() {
+		if fi, err := s.stat(currentRel); err == nil && fi.IsDir() {
 			expand[currentRel] = true
 		}
 		for d := path.Dir(currentRel); d != "." && d != "/" && d != ""; d = path.Dir(d) {
@@ -89,7 +88,7 @@ func (s *Server) expandSet(currentRel string, changedOnly bool, open map[string]
 		}
 	}
 	if changedOnly && s.repo != nil {
-		for d := range s.repo.Status().Touched {
+		for d := range s.status().Touched {
 			if rel, ok := s.serveRelFromRepoRel(d); ok {
 				expand[rel] = true
 			}
@@ -104,7 +103,7 @@ func (s *Server) treeChildren(dir, currentRel string, changedOnly bool, expand m
 	if depth > maxTreeDepth {
 		return nil
 	}
-	dirents, err := fs.ReadDir(s.fsRoot.FS(), dir)
+	dirents, err := s.readDir(dir)
 	if err != nil {
 		return nil
 	}
@@ -112,7 +111,7 @@ func (s *Server) treeChildren(dir, currentRel string, changedOnly bool, expand m
 	dirRepoRel := s.repoRel(dir)
 	var status *Status
 	if s.repo != nil {
-		status = s.repo.Status()
+		status = s.status()
 	}
 
 	ignored := s.ignoredIn(dirRepoRel, dirents)
@@ -151,7 +150,7 @@ func (s *Server) treeChildren(dir, currentRel string, changedOnly bool, expand m
 		n := treeNode{
 			Name:    name,
 			Rel:     childRel,
-			URL:     href(childRel, nil),
+			URL:     s.href(childRel, nil),
 			IsDir:   d.IsDir(),
 			Current: childRel == currentRel,
 		}
@@ -165,6 +164,18 @@ func (s *Server) treeChildren(dir, currentRel string, changedOnly bool, expand m
 		nodes = append(nodes, n)
 	}
 
+	if s.review != nil {
+		for _, p := range s.review.deleted[dir] {
+			e := status.Changed[p]
+			rel := path.Join(dir, path.Base(p))
+			if _, exists := s.review.files[rel]; exists {
+				continue
+			}
+			n := treeNode{Name: path.Base(p), Rel: rel, Current: rel == currentRel, URL: s.href(rel, nil)}
+			n.Badge, n.BadgeKind, n.BadgeLabel = badgeFor(e)
+			nodes = append(nodes, n)
+		}
+	}
 	sort.Slice(nodes, func(i, j int) bool {
 		if nodes[i].IsDir != nodes[j].IsDir {
 			return nodes[i].IsDir
@@ -187,16 +198,13 @@ func (s *Server) serveTree(w http.ResponseWriter, r *http.Request) {
 	if dir == "" {
 		dir = "."
 	}
-	fi, err := s.fsRoot.Stat(dir)
+	fi, err := s.stat(dir)
 	if err != nil || !fi.IsDir() {
 		http.Error(w, "not a directory", http.StatusNotFound)
 		return
 	}
 
-	changedOnly := false
-	if c, err := r.Cookie(cookieName); err == nil {
-		changedOnly = c.Value == "1"
-	}
+	changedOnly := s.changedOnly(w, r)
 
 	// The client passes the path it is displaying so that a directory expanded
 	// after page load still marks the current file.

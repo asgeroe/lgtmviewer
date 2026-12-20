@@ -1,0 +1,20 @@
+<section class="compare">
+  <h2>Compare revisions</h2>
+  <form action="/__rsrv/compare" method="get">
+    <label>From <input name="base" value="{{.Base}}" list="commits" required></label>
+    <label>To <input name="target" value="{{.Target}}" list="commits" required></label>
+    <button class="toggle on">Compare</button>
+    <datalist id="commits">{{range .Recent}}<option value="{{.Short}}">{{.Subject}}</option>{{end}}</datalist>
+  </form>
+  {{if .Error}}<p role="alert">{{.Error}}</p>{{end}}
+  <p>Enter a commit hash, branch, tag or revision like <code>HEAD~3</code>.</p>
+  <h3>Recent commits</h3>
+  <p>Select a commit to review it against its first parent.</p>
+  {{range .Recent}}
+  <div class="commit">
+    <a href="/__rsrv/compare?commit={{.ID}}"><code>{{.Short}}</code> {{.Subject}}</a>
+    <time>{{.Date}}</time>
+    <a href="/__rsrv/compare?base={{.ID}}&amp;target=HEAD">Compare to HEAD</a>
+  </div>
+  {{else}}<p>No commits found.</p>{{end}}
+</section>

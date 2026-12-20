@@ -2,7 +2,7 @@
 
 A read-only web viewer for a directory on a remote machine. Serves rendered
 markdown and HTML, syntax-highlighted source for everything else, and a
-side-by-side diff of the working tree against `HEAD`.
+side-by-side diff of the working tree against `HEAD` or between two commits.
 
 Built as a single static binary, so it drops onto a dev VM with `scp` and no
 runtime to install.
@@ -94,8 +94,7 @@ Each file gets a tab strip. Which tabs appear depends on the file:
 - **raw** — the bytes, served with their real content type. HTML files default
   to this, so relative assets and scripts still resolve.
 - **source** — syntax-highlighted, with linkable line numbers: `file.go#L42`.
-- **diff** — side by side, and only offered when the file actually differs from
-  `HEAD`.
+- **diff** — side by side, offered when the file differs from the selected base.
 
 Picking **diff** is sticky: move to another file through the tree, a listing or
 a breadcrumb — none of which carry a view — and you stay on the diff instead of
@@ -110,6 +109,25 @@ file to the next would be actively unhelpful.
 Directories list their contents and render `README.md` (or `index.md`) below the
 listing. Paths git ignores are hidden, which keeps `node_modules` and friends
 out of the way.
+
+## Reviewing commits
+
+Open **Compare** in the header. Select a recent commit to see what it changed
+relative to its first parent (or the empty tree for the initial commit). Select
+**Compare to HEAD** beside a commit to see everything that changed *since* it.
+For any other pair, enter commit hashes, branches, tags or expressions like
+`HEAD~3` in **From** and **To**. This compares the two snapshots directly,
+not their merge base.
+
+The review opens with **changed only** enabled by default. Changed text files
+open in diff view; source, rendered and raw views show the **To** revision.
+Turn off the filter to browse the rest of that snapshot. The filter preference
+is separate from the working tree's. **Working tree** returns to the live view.
+
+Review URLs pin both object IDs, so you can bookmark a review or open several
+in different tabs. No checkout is needed and the review does not auto-refresh.
+Anyone with access to the viewer can read historical versions under `-root`,
+including files that have since been deleted.
 
 ## Sidebar
 
@@ -192,7 +210,7 @@ Ticks are placed from measured row geometry rather than line counts, so a
 soft-wrapped line occupies its true height and the marks stay in register with
 what you actually scroll past.
 
-The comparison is always **working tree vs `HEAD`**, which is why it uses
+The default comparison is **working tree vs `HEAD`**, which is why it uses
 `git diff HEAD` rather than plain `git diff`: staged changes are still
 differences from the last commit, and would otherwise vanish from the view.
 
@@ -220,6 +238,5 @@ split has to happen before formatting.
 
 ## Not included
 
-No editing, no search. Diffs are against `HEAD` only — there is
-no branch or base-ref comparison, and no intra-line highlighting within a
-modified row.
+No editing, search or intra-line highlighting. The live working tree is always
+compared against `HEAD`.

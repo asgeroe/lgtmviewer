@@ -100,6 +100,14 @@ a:hover { text-decoration: underline; }
 }
 .toggle.on { background: var(--accent); color: #fff; border-color: var(--accent); }
 
+.compare { max-width: 900px; margin: auto; }
+.compare form, .commit { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.compare input { font: 14px var(--mono); color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px; }
+.compare button { cursor: pointer; padding: 7px 12px; }
+.commit { border-top: 1px solid var(--line); padding: 10px 0; }
+.commit a:first-child { flex: 1; overflow-wrap: anywhere; }
+.commit time, .compare p { color: var(--muted); }
+
 .badge {
   display: inline-block; min-width: 16px; padding: 0 5px;
   font-family: var(--mono); font-size: 11px; line-height: 16px; text-align: center;
